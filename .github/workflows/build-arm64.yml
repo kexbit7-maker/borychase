@@ -1,294 +1,74 @@
-Run ls -la docker/
-total 12
-drwxr-xr-x  2 runner runner 4096 Dec  4 16:36 .
-drwxr-xr-x 10 runner runner 4096 Dec  4 16:36 ..
--rw-r--r--  1 runner runner 2593 Dec  4 16:36 Dockerfile.linux
-#/bin/bash
+name: Build Linux ARM64 Wheel
 
-SCRIPT="$(readlink -f "$0")"
-SCRIPT_DIR="$(dirname "$SCRIPT")"
+on:
+  workflow_dispatch:
 
-cd "${SCRIPT_DIR}"
-docker buildx build -f ./docker/Dockerfile.linux . -t polychase
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
 
-docker run --name polychase -d -i -t polychase /bin/sh
-docker cp polychase:/work/polychase-src/wheelhouse/. ./blender_addon/wheels
+      - name: Inspect triplets and ports
+        run: |
+          ls -la vcpkg-triplets/ || true
+          cat vcpkg-triplets/x64-linux.cmake || true
 
-docker container stop polychase
-docker container rm polychase
-Using Dockerfile: docker/Dockerfile.linux
-FROM dockcross/manylinux_2_28-x64:20250702-70cca21
+      - name: Build ARM64 Wheel in manylinux_2_28_aarch64
+        run: |
+          cat << 'EOF' > Dockerfile.arm64
+          FROM quay.io/pypa/manylinux_2_28_aarch64
 
-# Build dependencies using vcpkg
-ARG VCPKG_ROOT=/work/vcpkg
-ARG VCPKG_DEPS=/work/vcpkg_deps
-ARG VCPKG_INSTALLED_DIR=${VCPKG_DEPS}/vcpkg_installed
+          RUN dnf install -y git cmake ninja-build wget curl zip unzip tar perl-IPC-Cmd perl-core pkgconfig libxkbcommon-devel wayland-devel libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel
 
-RUN git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git ${VCPKG_ROOT}
-WORKDIR ${VCPKG_ROOT}
-RUN ./bootstrap-vcpkg.sh
+          ARG VCPKG_ROOT=/work/vcpkg
+          ARG VCPKG_DEPS=/work/vcpkg_deps
+          ARG VCPKG_INSTALLED_DIR=${VCPKG_DEPS}/vcpkg_installed
 
-WORKDIR ${VCPKG_DEPS}
-COPY vcpkg.json .
+          RUN git clone --depth 1 --branch 2025.12.12 https://github.com ${VCPKG_ROOT}
+          WORKDIR ${VCPKG_ROOT}
+          RUN ./bootstrap-vcpkg.sh
 
-COPY vcpkg-triplets/x64-linux.cmake vcpkg-triplets/x64-linux.cmake
-COPY vcpkg-ports vcpkg-ports
+          WORKDIR ${VCPKG_DEPS}
+          COPY vcpkg.json .
+          COPY vcpkg-triplets vcpkg-triplets
+          COPY vcpkg-ports vcpkg-ports
 
-RUN ${VCPKG_ROOT}/vcpkg install --triplet x64-linux --overlay-triplets=vcpkg-triplets --overlay-ports=vcpkg-ports
+          # Копируем настройки триплета x64-linux в arm64-linux с заменой архитектуры
+          RUN cp vcpkg-triplets/x64-linux.cmake vcpkg-triplets/arm64-linux.cmake && \
+              sed -i 's/x64/arm64/g' vcpkg-triplets/arm64-linux.cmake
 
-# Build python3.11
-RUN wget https://www.python.org/ftp/python/3.11.13/Python-3.11.13.tgz
-RUN tar xzf Python-3.11.13.tgz
-RUN cd Python-3.11.13 && ./configure --enable-optimizations && make -j `nproc` && make -j `nproc` altinstall
+          RUN ${VCPKG_ROOT}/vcpkg install --triplet arm64-linux --overlay-triplets=vcpkg-triplets --overlay-ports=vcpkg-ports
 
-RUN /usr/local/bin/pip3.11 install build
-RUN /usr/local/bin/pip3.11 install scikit-build-core
-RUN /usr/local/bin/pip3.11 install auditwheel
+          WORKDIR /work/polychase-src
+          COPY . .
 
-# Build python3.13
-RUN wget https://www.python.org/ftp/python/3.13.12/Python-3.13.12.tgz
-RUN tar xzf Python-3.13.12.tgz
-RUN cd Python-3.13.12 && ./configure --enable-optimizations && make -j `nproc` && make -j `nproc` altinstall
+          ARG CMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+          ARG VCPKG_OVERLAY_TRIPLETS="${VCPKG_DEPS}/vcpkg-triplets"
+          ARG VCPKG_OVERLAY_PORTS="${VCPKG_DEPS}/vcpkg-ports"
 
-RUN /usr/local/bin/pip3.13 install build
-RUN /usr/local/bin/pip3.13 install scikit-build-core
-RUN /usr/local/bin/pip3.13 install auditwheel
+          # Сборка под Python 3.11 (Blender 4.2 - 4.5)
+          RUN /opt/python/cp311-cp311/bin/pip install build scikit-build-core auditwheel && \
+              /opt/python/cp311-cp311/bin/python -m build --wheel --no-isolation -Ccmake.args="-DCMAKE_BUILD_TYPE=Release;-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE};-DVCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR};-DVCPKG_OVERLAY_TRIPLETS=${VCPKG_OVERLAY_TRIPLETS};-DVCPKG_OVERLAY_PORTS=${VCPKG_OVERLAY_PORTS};-DVCPKG_TARGET_TRIPLET=arm64-linux;-DPYTHON_EXECUTABLE=/opt/python/cp311-cp311/bin/python;-DDEVELOPMENT_INSTALL=OFF" && \
+              /opt/python/cp311-cp311/bin/python -m auditwheel repair ./dist/*cp311*.whl
 
-WORKDIR /work/polychase-src
-COPY . .
+          # Сборка под Python 3.13 (Blender 5.1+)
+          RUN /opt/python/cp313-cp313/bin/pip install build scikit-build-core auditwheel && \
+              /opt/python/cp313-cp313/bin/python -m build --wheel --no-isolation -Ccmake.args="-DCMAKE_BUILD_TYPE=Release;-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE};-DVCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR};-DVCPKG_OVERLAY_TRIPLETS=${VCPKG_OVERLAY_TRIPLETS};-DVCPKG_OVERLAY_PORTS=${VCPKG_OVERLAY_PORTS};-DVCPKG_TARGET_TRIPLET=arm64-linux;-DPYTHON_EXECUTABLE=/opt/python/cp313-cp313/bin/python;-DDEVELOPMENT_INSTALL=OFF" && \
+              /opt/python/cp313-cp313/bin/python -m auditwheel repair ./dist/*cp313*.whl
+          EOF
 
-ARG VCPKG_ROOT=/work/vcpkg
-ARG VCPKG_DEPS=/work/vcpkg_deps
-ARG VCPKG_INSTALLED_DIR=${VCPKG_DEPS}/vcpkg_installed
+          docker build -f Dockerfile.arm64 -t polychase-arm64 .
+          docker create --name polychase-extract polychase-arm64
+          mkdir -p wheelhouse
+          docker cp polychase-extract:/work/polychase-src/wheelhouse/. ./wheelhouse/
+          docker rm polychase-extract
 
-ARG CMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-ARG VCPKG_OVERLAY_TRIPLETS="${VCPKG_DEPS}/vcpkg-triplets"
-ARG VCPKG_OVERLAY_PORTS="${VCPKG_DEPS}/vcpkg-ports"
-
-RUN /usr/local/bin/python3.11 -m build --wheel --no-isolation -Ccmake.args="-DCMAKE_BUILD_TYPE=Release;-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE};-DVCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR};-DVCPKG_OVERLAY_TRIPLETS=${VCPKG_OVERLAY_TRIPLETS};-DVCPKG_OVERLAY_PORTS=${VCPKG_OVERLAY_PORTS};-DVCPKG_TARGET_TRIPLET=x64-linux;-DPYTHON_EXECUTABLE=/usr/local/bin/python3.11;-DDEVELOPMENT_INSTALL=OFF"
-
-RUN /usr/local/bin/python3.11 -m auditwheel repair ./dist/*
-
-RUN /usr/local/bin/python3.13 -m build --wheel --no-isolation -Ccmake.args="-DCMAKE_BUILD_TYPE=Release;-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE};-DVCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR};-DVCPKG_OVERLAY_TRIPLETS=${VCPKG_OVERLAY_TRIPLETS};-DVCPKG_OVERLAY_PORTS=${VCPKG_OVERLAY_PORTS};-DVCPKG_TARGET_TRIPLET=x64-linux;-DPYTHON_EXECUTABLE=/usr/local/bin/python3.13;-DDEVELOPMENT_INSTALL=OFF"
-
-RUN /usr/local/bin/python3.13 -m auditwheel repair ./dist/*
-#0 building with "default" instance using docker driver
-
-#1 [internal] load build definition from Dockerfile.linux
-#1 transferring dockerfile: 2.64kB done
-#1 DONE 0.0s
-
-#2 [auth] dockcross/manylinux_2_28-x64:pull token for registry-1.docker.io
-#2 DONE 0.0s
-
-#3 [internal] load metadata for docker.io/dockcross/manylinux_2_28-x64:20250702-70cca21
-#3 DONE 0.3s
-
-#4 [internal] load .dockerignore
-#4 transferring context: 91B done
-#4 DONE 0.0s
-
-#5 [internal] load build context
-#5 transferring context: 3.93MB 0.0s done
-#5 DONE 0.0s
-
-#6 [ 1/27] FROM docker.io/dockcross/manylinux_2_28-x64:20250702-70cca21@sha256:87a46ecaca93b96b245d82ad040114f2f1585f23c6a0b54b8990e03599cd7472
-#6 resolve docker.io/dockcross/manylinux_2_28-x64:20250702-70cca21@sha256:87a46ecaca93b96b245d82ad040114f2f1585f23c6a0b54b8990e03599cd7472 done
-#6 sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 3.15MB / 71.79MB 0.1s
-#6 sha256:87a46ecaca93b96b245d82ad040114f2f1585f23c6a0b54b8990e03599cd7472 8.45kB / 8.45kB done
-#6 sha256:abf89349becab9dea7a1b43fd9e37427a03a0aebf9d5c95d5366659591b28285 24.18kB / 24.18kB done
-#6 sha256:e79348c7c63b2eff65c39f84caa4c7f240307c5880bb96c16f05727d190e5544 0B / 3.06kB 0.1s
-#6 sha256:3bd522843cba6f6a612575e52966b4848d59c04c810a86ca6fdafdce7d0260fd 0B / 562B 0.1s
-#6 sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 9.44MB / 71.79MB 0.2s
-#6 sha256:e79348c7c63b2eff65c39f84caa4c7f240307c5880bb96c16f05727d190e5544 3.06kB / 3.06kB 0.1s done
-#6 sha256:3bd522843cba6f6a612575e52966b4848d59c04c810a86ca6fdafdce7d0260fd 562B / 562B 0.1s done
-#6 sha256:56c06f36abdecebb6d05e07b19d06b62dd4985c8c06be20c9ee9af520ef5a00d 0B / 369B 0.2s
-#6 sha256:e9a89bd7d45e06b008508640c8de5a84ec021aeb72ebb954500d19156cb580cf 83B / 83B 0.1s done
-#6 sha256:739f62d01c8753a700311fbf772648b54877679262d7e21c206a2798255a3b29 0B / 5.02kB 0.2s
-#6 sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 33.55MB / 71.79MB 0.3s
-#6 sha256:56c06f36abdecebb6d05e07b19d06b62dd4985c8c06be20c9ee9af520ef5a00d 369B / 369B 0.2s done
-#6 sha256:739f62d01c8753a700311fbf772648b54877679262d7e21c206a2798255a3b29 5.02kB / 5.02kB 0.2s done
-#6 sha256:0802c768833fa0ab75a551cda0bbcdb2832217fa822c9000fc4d1182a4de99d9 0B / 1.56kB 0.3s
-#6 sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 71.79MB / 71.79MB 0.5s
-#6 sha256:0802c768833fa0ab75a551cda0bbcdb2832217fa822c9000fc4d1182a4de99d9 1.56kB / 1.56kB 0.3s done
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 4.19MB / 231.38MB 0.5s
-#6 sha256:4597b3217dc324fe22fba402612f772dab87bb28ecc03746ce854e013640671c 916B / 916B 0.4s done
-#6 sha256:888232ee5789ca7afec1bc9bdf7d0bc4414eddec5b52ee87f33bfd8c500a9ea4 0B / 1.00MB 0.5s
-#6 sha256:888232ee5789ca7afec1bc9bdf7d0bc4414eddec5b52ee87f33bfd8c500a9ea4 1.00MB / 1.00MB 0.6s
-#6 extracting sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3
-#6 sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 71.79MB / 71.79MB 0.7s done
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 25.17MB / 231.38MB 0.7s
-#6 sha256:888232ee5789ca7afec1bc9bdf7d0bc4414eddec5b52ee87f33bfd8c500a9ea4 1.00MB / 1.00MB 0.7s done
-#6 sha256:95e2e07d007d72a993d452fbc5ac73b0c00bb9c7e09c2ba8822a88df756fae06 0B / 914B 0.7s
-#6 sha256:d9fe7855bcc49399a3423f4eea232d431b1ab996458f999fe1899a661bfd56e7 0B / 701.92kB 0.7s
-#6 sha256:95e2e07d007d72a993d452fbc5ac73b0c00bb9c7e09c2ba8822a88df756fae06 914B / 914B 0.7s done
-#6 sha256:d9fe7855bcc49399a3423f4eea232d431b1ab996458f999fe1899a661bfd56e7 701.92kB / 701.92kB 0.8s done
-#6 sha256:e76101df2d22d4d4866036efdc1be310ad7dbfd5743a9e703f8d2690bcf30e7e 0B / 575B 0.9s
-#6 sha256:948a5a68e15078334eccbf1a7ba8dededaffbb4b3b86da0a6f042a315c9aae77 0B / 682.97kB 0.9s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 50.33MB / 231.38MB 1.0s
-#6 sha256:e76101df2d22d4d4866036efdc1be310ad7dbfd5743a9e703f8d2690bcf30e7e 575B / 575B 0.9s done
-#6 sha256:948a5a68e15078334eccbf1a7ba8dededaffbb4b3b86da0a6f042a315c9aae77 682.97kB / 682.97kB 0.9s done
-#6 sha256:d48d4253e64f5c6812997ec49c4633b0e33f39e1e52bd5f6b8f79150a1c320e9 993B / 993B 1.0s done
-#6 sha256:83cad4e05b102c9f0d7d50582166bb51d13c3b603e8f99136d06be403b3884cc 0B / 85.97kB 1.0s
-#6 sha256:bcbfc27c5bd1e73a1a9ed0c106300b96543de44077ac021f4f1dd4c094158d67 0B / 1.51MB 1.0s
-#6 sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1 32B / 32B 1.0s done
-#6 sha256:83cad4e05b102c9f0d7d50582166bb51d13c3b603e8f99136d06be403b3884cc 85.97kB / 85.97kB 1.1s done
-#6 sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 0B / 12.42MB 1.1s
-#6 sha256:bcbfc27c5bd1e73a1a9ed0c106300b96543de44077ac021f4f1dd4c094158d67 1.51MB / 1.51MB 1.1s done
-#6 sha256:8a20297ff25a6119e50cd31e7b0d9b533af70e86a81b0fc7acfbe976d4e145e8 0B / 390.90kB 1.2s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 66.06MB / 231.38MB 1.3s
-#6 sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 3.15MB / 12.42MB 1.3s
-#6 sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 9.44MB / 12.42MB 1.4s
-#6 sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 12.42MB / 12.42MB 1.5s
-#6 sha256:8a20297ff25a6119e50cd31e7b0d9b533af70e86a81b0fc7acfbe976d4e145e8 390.90kB / 390.90kB 1.5s done
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 89.13MB / 231.38MB 1.6s
-#6 sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 12.42MB / 12.42MB 1.5s done
-#6 sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 0B / 14.53MB 1.6s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 0B / 203.30MB 1.6s
-#6 sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 2.10MB / 14.53MB 1.8s
-#6 sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 8.39MB / 14.53MB 1.9s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 16.78MB / 203.30MB 1.9s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 112.20MB / 231.38MB 2.0s
-#6 extracting sha256:2609da11fd88b1bbd9d644ca322ced1094671722bc7e7d1fee944c9bb693d0f3 1.3s done
-#6 sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 14.53MB / 14.53MB 2.0s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 27.26MB / 203.30MB 2.0s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 124.78MB / 231.38MB 2.1s
-#6 sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 14.53MB / 14.53MB 2.0s done
-#6 extracting sha256:3bd522843cba6f6a612575e52966b4848d59c04c810a86ca6fdafdce7d0260fd done
-#6 sha256:ec727ef90915696c9e5ba3e9320150ca25fe7316cc94167dc494e4d2c74dd4c9 264B / 264B 2.1s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 45.09MB / 203.30MB 2.4s
-#6 sha256:ec727ef90915696c9e5ba3e9320150ca25fe7316cc94167dc494e4d2c74dd4c9 264B / 264B 2.2s done
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 143.65MB / 231.38MB 2.5s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 60.82MB / 203.30MB 2.5s
-#6 extracting sha256:e79348c7c63b2eff65c39f84caa4c7f240307c5880bb96c16f05727d190e5544 done
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 0B / 64.01MB 2.5s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 161.48MB / 231.38MB 2.7s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 6.29MB / 64.01MB 2.7s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 84.93MB / 203.30MB 2.9s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 27.26MB / 64.01MB 2.9s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 182.45MB / 231.38MB 3.1s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 100.66MB / 203.30MB 3.1s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 38.80MB / 64.01MB 3.1s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 54.53MB / 64.01MB 3.2s
-#6 extracting sha256:e9a89bd7d45e06b008508640c8de5a84ec021aeb72ebb954500d19156cb580cf done
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 122.68MB / 203.30MB 3.3s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 58.72MB / 64.01MB 3.3s
-#6 extracting sha256:56c06f36abdecebb6d05e07b19d06b62dd4985c8c06be20c9ee9af520ef5a00d
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 201.33MB / 231.38MB 3.5s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 64.01MB / 64.01MB 3.5s
-#6 extracting sha256:56c06f36abdecebb6d05e07b19d06b62dd4985c8c06be20c9ee9af520ef5a00d done
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 134.22MB / 203.30MB 3.6s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 228.59MB / 231.38MB 3.9s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 166.72MB / 203.30MB 3.9s
-#6 sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 64.01MB / 64.01MB 3.7s done
-#6 extracting sha256:739f62d01c8753a700311fbf772648b54877679262d7e21c206a2798255a3b29 done
-#6 sha256:cab3ed5b154d28661315d729c21af352ec83bc273d20ffbee81c3c98bf176a71 276B / 276B 3.8s done
-#6 sha256:d811251d3edde4277d80892b0183fa91f97014929ffdab3bc0c1607ef1e13a95 0B / 1.42kB 4.0s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 188.74MB / 203.30MB 4.2s
-#6 sha256:d811251d3edde4277d80892b0183fa91f97014929ffdab3bc0c1607ef1e13a95 1.42kB / 1.42kB 4.2s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 201.33MB / 203.30MB 4.4s
-#6 sha256:d811251d3edde4277d80892b0183fa91f97014929ffdab3bc0c1607ef1e13a95 1.42kB / 1.42kB 4.2s done
-#6 sha256:023c9503efcee4dff6b10e435136cd417a2b8cd0176d4ba495b5c78addb01d76 0B / 961.09kB 4.6s
-#6 sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 231.38MB / 231.38MB 4.6s done
-#6 sha256:023c9503efcee4dff6b10e435136cd417a2b8cd0176d4ba495b5c78addb01d76 961.09kB / 961.09kB 4.8s
-#6 sha256:db7c48b8be4d0b8991899dc093892877a091706266a4a9bef9cfc95ae45d1d1b 0B / 3.32kB 5.0s
-#6 sha256:023c9503efcee4dff6b10e435136cd417a2b8cd0176d4ba495b5c78addb01d76 961.09kB / 961.09kB 5.0s done
-#6 sha256:db7c48b8be4d0b8991899dc093892877a091706266a4a9bef9cfc95ae45d1d1b 3.32kB / 3.32kB 5.1s
-#6 sha256:9f6cba7e4e4883e6c9a06a120654f6f7c75c37beb4c581f8ceb1ca79112d202e 0B / 4.72kB 5.3s
-#6 sha256:db7c48b8be4d0b8991899dc093892877a091706266a4a9bef9cfc95ae45d1d1b 3.32kB / 3.32kB 5.3s done
-#6 sha256:9f6cba7e4e4883e6c9a06a120654f6f7c75c37beb4c581f8ceb1ca79112d202e 4.72kB / 4.72kB 5.4s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 0B / 456.58MB 5.5s
-#6 sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 203.30MB / 203.30MB 5.5s done
-#6 sha256:9f6cba7e4e4883e6c9a06a120654f6f7c75c37beb4c581f8ceb1ca79112d202e 4.72kB / 4.72kB 5.5s done
-#6 sha256:4c91048f4f12426e47ed66fba6df05f4746b71c1efd19578826ecd66c1814db1 94B / 94B 5.6s done
-#6 sha256:c8df785fa3b221139501fe0e485d20df7e5608b2fbe9578c6cb79581554b646f 406B / 406B 5.6s done
-#6 sha256:98d1fb80ebed21a9c6c1a60c4ef681ce09e862ad7dc58f4c6a2e2cd1647214c9 0B / 608B 5.7s
-#6 sha256:8df885efc8daf0f5f74980b2bd586cdae6114a3b61fc0b7abe5619b8a8adfdda 0B / 409B 5.7s
-#6 sha256:98d1fb80ebed21a9c6c1a60c4ef681ce09e862ad7dc58f4c6a2e2cd1647214c9 608B / 608B 5.8s done
-#6 sha256:8df885efc8daf0f5f74980b2bd586cdae6114a3b61fc0b7abe5619b8a8adfdda 409B / 409B 5.9s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 25.17MB / 456.58MB 6.1s
-#6 sha256:8df885efc8daf0f5f74980b2bd586cdae6114a3b61fc0b7abe5619b8a8adfdda 409B / 409B 6.1s done
-#6 sha256:efd5b084a07d6531593e33073d87d20644c4447fd2f9a90e6d52152dd50979bb 0B / 193B 6.1s
-#6 sha256:efd5b084a07d6531593e33073d87d20644c4447fd2f9a90e6d52152dd50979bb 193B / 193B 6.2s done
-#6 sha256:ee061187a5d3a7e247d4e14baa40fa662b2e2c0533bdbc651e13dc07762d61fe 419B / 419B 6.3s done
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 50.33MB / 456.58MB 6.4s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 82.84MB / 456.58MB 7.0s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 119.54MB / 456.58MB 7.5s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 150.99MB / 456.58MB 8.0s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 189.79MB / 456.58MB 8.6s
-#6 extracting sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 219.15MB / 456.58MB 9.0s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 248.51MB / 456.58MB 9.5s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 272.63MB / 456.58MB 10.0s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 295.70MB / 456.58MB 10.2s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 327.16MB / 456.58MB 10.6s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 356.52MB / 456.58MB 11.0s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 383.78MB / 456.58MB 11.4s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 423.62MB / 456.58MB 11.9s
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 455.08MB / 456.58MB 12.4s
-#6 extracting sha256:2032f12d0d06972f0e05c056207dc6491d402da11a92c2654244ecc324f3fa0a 3.8s done
-#6 sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 456.58MB / 456.58MB 13.6s done
-#6 extracting sha256:0802c768833fa0ab75a551cda0bbcdb2832217fa822c9000fc4d1182a4de99d9
-#6 extracting sha256:0802c768833fa0ab75a551cda0bbcdb2832217fa822c9000fc4d1182a4de99d9 done
-#6 extracting sha256:4597b3217dc324fe22fba402612f772dab87bb28ecc03746ce854e013640671c done
-#6 extracting sha256:888232ee5789ca7afec1bc9bdf7d0bc4414eddec5b52ee87f33bfd8c500a9ea4 0.0s done
-#6 extracting sha256:95e2e07d007d72a993d452fbc5ac73b0c00bb9c7e09c2ba8822a88df756fae06 done
-#6 extracting sha256:d9fe7855bcc49399a3423f4eea232d431b1ab996458f999fe1899a661bfd56e7 0.0s done
-#6 extracting sha256:e76101df2d22d4d4866036efdc1be310ad7dbfd5743a9e703f8d2690bcf30e7e done
-#6 extracting sha256:948a5a68e15078334eccbf1a7ba8dededaffbb4b3b86da0a6f042a315c9aae77
-#6 extracting sha256:948a5a68e15078334eccbf1a7ba8dededaffbb4b3b86da0a6f042a315c9aae77 0.0s done
-#6 extracting sha256:d48d4253e64f5c6812997ec49c4633b0e33f39e1e52bd5f6b8f79150a1c320e9 done
-#6 extracting sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1 done
-#6 extracting sha256:83cad4e05b102c9f0d7d50582166bb51d13c3b603e8f99136d06be403b3884cc done
-#6 extracting sha256:bcbfc27c5bd1e73a1a9ed0c106300b96543de44077ac021f4f1dd4c094158d67 0.0s done
-#6 extracting sha256:cb6bc7ca2af7aeac6c5db5180cb61540b383878d2cb9a9abfc8c3347aff455cb 0.1s done
-#6 extracting sha256:8a20297ff25a6119e50cd31e7b0d9b533af70e86a81b0fc7acfbe976d4e145e8
-#6 extracting sha256:8a20297ff25a6119e50cd31e7b0d9b533af70e86a81b0fc7acfbe976d4e145e8 done
-#6 extracting sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 0.1s
-#6 extracting sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 5.3s
-#6 extracting sha256:9909ec161aa07b95ddf68b110555cf8823191e4cfeaf35a8eda962a079c60f84 5.8s done
-#6 extracting sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b
-#6 extracting sha256:d251bd0738e7d8d57d643f6e4465eb512da46ba1ed65657a83615a9c83b1d56b 0.2s done
-#6 extracting sha256:ec727ef90915696c9e5ba3e9320150ca25fe7316cc94167dc494e4d2c74dd4c9
-#6 extracting sha256:ec727ef90915696c9e5ba3e9320150ca25fe7316cc94167dc494e4d2c74dd4c9 done
-#6 extracting sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 0.1s
-#6 extracting sha256:95a4eca02b7257ff3a6bc88aae5fd8f9b8289c18d849d6cf6bf7a5906758b582 2.0s done
-#6 extracting sha256:cab3ed5b154d28661315d729c21af352ec83bc273d20ffbee81c3c98bf176a71
-#6 extracting sha256:cab3ed5b154d28661315d729c21af352ec83bc273d20ffbee81c3c98bf176a71 done
-#6 extracting sha256:d811251d3edde4277d80892b0183fa91f97014929ffdab3bc0c1607ef1e13a95 done
-#6 extracting sha256:023c9503efcee4dff6b10e435136cd417a2b8cd0176d4ba495b5c78addb01d76 done
-#6 extracting sha256:db7c48b8be4d0b8991899dc093892877a091706266a4a9bef9cfc95ae45d1d1b done
-#6 extracting sha256:9f6cba7e4e4883e6c9a06a120654f6f7c75c37beb4c581f8ceb1ca79112d202e done
-#6 extracting sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 0.1s
-#6 extracting sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 5.4s
-#6 extracting sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 10.5s
-#6 extracting sha256:b449363fd3512e403ffc80ee21293786104230f4d149b4691804d5495c1f686d 11.4s done
-#6 extracting sha256:c8df785fa3b221139501fe0e485d20df7e5608b2fbe9578c6cb79581554b646f
-#6 extracting sha256:c8df785fa3b221139501fe0e485d20df7e5608b2fbe9578c6cb79581554b646f done
-#6 extracting sha256:4c91048f4f12426e47ed66fba6df05f4746b71c1efd19578826ecd66c1814db1 done
-#6 extracting sha256:98d1fb80ebed21a9c6c1a60c4ef681ce09e862ad7dc58f4c6a2e2cd1647214c9 done
-#6 extracting sha256:8df885efc8daf0f5f74980b2bd586cdae6114a3b61fc0b7abe5619b8a8adfdda done
-#6 extracting sha256:efd5b084a07d6531593e33073d87d20644c4447fd2f9a90e6d52152dd50979bb done
-#6 extracting sha256:ee061187a5d3a7e247d4e14baa40fa662b2e2c0533bdbc651e13dc07762d61fe done
-#6 DONE 47.6s
-
-#7 [ 2/27] RUN git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git /work/vcpkg
-#7 0.078 exec /bin/sh: exec format error
-#7 ERROR: process "/bin/sh -c git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git ${VCPKG_ROOT}" did not complete successfully: exit code: 255
-------
- > [ 2/27] RUN git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git /work/vcpkg:
-0.078 exec /bin/sh: exec format error
-------
-
- 1 warning found (use docker --debug to expand):
- - InvalidBaseImagePlatform: Base image dockcross/manylinux_2_28-x64:20250702-70cca21 was pulled with platform "linux/amd64", expected "linux/arm64" for current build (line 1)
-Dockerfile.linux:8
---------------------
-   6 |     ARG VCPKG_INSTALLED_DIR=${VCPKG_DEPS}/vcpkg_installed
-   7 |     
-   8 | >>> RUN git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git ${VCPKG_ROOT}
-   9 |     WORKDIR ${VCPKG_ROOT}
-  10 |     RUN ./bootstrap-vcpkg.sh
---------------------
-ERROR: failed to build: failed to solve: process "/bin/sh -c git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git ${VCPKG_ROOT}" did not complete successfully: exit code: 255
-Error: Process completed with exit code 1.
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: polychase-arm64-wheels
+          path: wheelhouse/*.whl
