@@ -1,0 +1,28 @@
+name: Build Linux ARM64 Wheel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Docker image
+        run: docker build -t polychase-arm64 -f docker/Dockerfile .
+
+      - name: Build wheel
+        run: docker run --rm -v "${{ github.workspace }}:/workspace" -w /workspace polychase-arm64 bash build_wheel.sh
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polychase-arm64-wheel
+          path: |
+            dist/*.whl
+            wheelhouse/*.whl
+          if-no-files-found: warn
