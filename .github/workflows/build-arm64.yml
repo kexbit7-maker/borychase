@@ -12,8 +12,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build Docker image
-        run: docker build -t polychase-arm64 -f docker/Dockerfile .
+      - name: Inspect docker folder and build
+        run: |
+          ls -la docker/
+          cat build_wheel.sh
+          DOCKERFILE_PATH=$(find docker -maxdepth 1 -type f | head -n 1)
+          echo "Using Dockerfile: $DOCKERFILE_PATH"
+          cat "$DOCKERFILE_PATH"
+          docker build -t polychase-arm64 -f "$DOCKERFILE_PATH" .
 
       - name: Build wheel
         run: docker run --rm -v "${{ github.workspace }}:/workspace" -w /workspace polychase-arm64 bash build_wheel.sh
